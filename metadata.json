@@ -1,0 +1,6 @@
+{
+  "name": "PulseBridge",
+  "description": "Battery-efficient Wear OS passive heart rate monitor and Android Health Connect secondary sync bridge for Pixel Watch 2.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

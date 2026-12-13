@@ -3,6 +3,10 @@ package com.example.shared
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.roundToLong
 
 @JsonClass(generateAdapter = true)
@@ -54,6 +58,22 @@ object HeartRatePayloadCodec {
         batchAdapter.fromJson(json)
     }.getOrNull()
 
+    fun compressBatch(payload: HeartRateBatchPayload): ByteArray {
+        val jsonBytes = encodeBatch(payload).toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { gzip ->
+            gzip.write(jsonBytes)
+        }
+        return out.toByteArray()
+    }
+
+    fun decompressBatch(compressedBytes: ByteArray): HeartRateBatchPayload? = runCatching {
+        val json = GZIPInputStream(ByteArrayInputStream(compressedBytes)).bufferedReader(Charsets.UTF_8).use {
+            it.readText()
+        }
+        decodeBatch(json)
+    }.getOrNull()
+
     fun encodeAck(ack: BatchAckPayload): String = ackAdapter.toJson(ack)
 
     fun decodeAck(json: String): BatchAckPayload? = runCatching {
@@ -72,6 +92,35 @@ object HeartRatePayloadCodec {
             }
             .sortedBy { it.timestampEpochMs }
             .distinctBy { it.timestampEpochMs }
+    }
+
+    /**
+     * Aggregates dense high-frequency heart rate samples into fixed time buckets
+     * (e.g. 15s in Eco mode, 5s in Standard mode), preserving average BPM and
+     * highest sensor accuracy per bucket. Prevents overnight accumulation of 144k+
+     * raw sub-second points while retaining full physiological trend fidelity.
+     */
+    fun downsampleByInterval(
+        samples: List<HeartRateSamplePayload>,
+        bucketIntervalMs: Long
+    ): List<HeartRateSamplePayload> {
+        val clean = sanitizeSamples(samples)
+        if (clean.isEmpty() || bucketIntervalMs <= 0L) return clean
+
+        return clean
+            .groupBy { it.timestampEpochMs / bucketIntervalMs }
+            .entries
+            .sortedBy { it.key }
+            .map { (_, bucketSamples) ->
+                val avgBpm = bucketSamples.map { it.bpm }.average()
+                val representativeTs = bucketSamples.last().timestampEpochMs
+                val bestAccuracy = bucketSamples.maxOf { it.accuracyStatus }
+                HeartRateSamplePayload(
+                    timestampEpochMs = representativeTs,
+                    bpm = (avgBpm * 10.0).roundToLong() / 10.0,
+                    accuracyStatus = bestAccuracy
+                )
+            }
     }
 
     fun summarize(batch: HeartRateBatchPayload): HeartRateBatchSummary? {

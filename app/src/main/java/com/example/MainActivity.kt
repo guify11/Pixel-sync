@@ -71,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -93,10 +94,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.HealthConnectSyncStatus
 import com.example.data.SyncedBatchEntity
+import com.example.data.SyncedVitalEntity
 import com.example.health.HealthConnectRecordItem
+import com.example.ui.ExtendedVitalsOverviewCard
+import com.example.ui.HealthConnectVitalRecordCard
+import com.example.ui.LogVitalDialog
 import com.example.ui.PulseBridgeUiState
 import com.example.ui.PulseBridgeViewModel
 import com.example.ui.PulseWaveformChart
+import com.example.ui.SyncedVitalQueueCard
 import com.example.ui.theme.PulseBridgeTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -138,6 +144,7 @@ fun PulseBridgePhoneApp(viewModel: PulseBridgeViewModel = viewModel()) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showLogVitalDialog by rememberSaveable { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = PermissionController.createRequestPermissionResultContract()
@@ -159,6 +166,16 @@ fun PulseBridgePhoneApp(viewModel: PulseBridgeViewModel = viewModel()) {
 
     val requestPermissions: () -> Unit = {
         permissionLauncher.launch(viewModel.healthConnectRepo.requiredPermissions)
+    }
+
+    if (showLogVitalDialog) {
+        LogVitalDialog(
+            onDismiss = { showLogVitalDialog = false },
+            onSubmit = { metricType, primary, secondary ->
+                showLogVitalDialog = false
+                viewModel.logAndSyncVital(metricType, primary, secondary)
+            }
+        )
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -277,11 +294,13 @@ fun PulseBridgePhoneApp(viewModel: PulseBridgeViewModel = viewModel()) {
                             onOpenHealthConnect = openHealthConnectSettings,
                             onRequestWatchFlush = viewModel::requestWatchFlush,
                             onRetryPendingWrites = viewModel::retryPendingWrites,
+                            onOpenLogVitalDialog = { showLogVitalDialog = true },
                             modifier = contentModifier
                         )
 
                         BridgeDestination.BATCHES -> BatchesScreen(
                             batches = uiState.recentBatches,
+                            vitals = uiState.recentVitals,
                             onRetryPending = viewModel::retryPendingWrites,
                             modifier = contentModifier
                         )
@@ -307,6 +326,7 @@ private fun BridgeDashboardScreen(
     onOpenHealthConnect: () -> Unit,
     onRequestWatchFlush: () -> Unit,
     onRetryPendingWrites: () -> Unit,
+    onOpenLogVitalDialog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -394,6 +414,14 @@ private fun BridgeDashboardScreen(
         }
 
         item {
+            ExtendedVitalsOverviewCard(
+                recentVitals = uiState.recentVitals,
+                healthConnectVitals = uiState.healthConnectSnapshot.vitalRecords,
+                onOpenLogDialog = onOpenLogVitalDialog
+            )
+        }
+
+        item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -415,6 +443,7 @@ private fun BridgeDashboardScreen(
                     Text("Flush Watch")
                 }
 
+                val pendingTotal = uiState.pendingBatchCount + uiState.pendingVitalsCount
                 OutlinedButton(
                     onClick = onRetryPendingWrites,
                     modifier = Modifier
@@ -428,7 +457,7 @@ private fun BridgeDashboardScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Retry Queue (${uiState.pendingBatchCount})")
+                    Text("Retry Queue ($pendingTotal)")
                 }
             }
         }
@@ -559,11 +588,12 @@ private fun HealthConnectStatusCard(
     onOpenHealthConnect: () -> Unit
 ) {
     val sdkAvailable = uiState.healthConnectSnapshot.sdkStatus == HealthConnectClient.SDK_AVAILABLE
-    val granted = uiState.healthConnectSnapshot.permissionsGranted
+    val hrGranted = uiState.healthConnectSnapshot.permissionsGranted
+    val allVitalsGranted = uiState.healthConnectSnapshot.allVitalsPermissionsGranted
 
     Card(
         colors = CardDefaults.cardColors(
-            containerColor = if (sdkAvailable && granted) {
+            containerColor = if (sdkAvailable && allVitalsGranted) {
                 MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
             } else {
                 MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
@@ -578,13 +608,13 @@ private fun HealthConnectStatusCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = if (sdkAvailable && granted) {
+                    imageVector = if (sdkAvailable && allVitalsGranted) {
                         Icons.Rounded.CheckCircle
                     } else {
                         Icons.Rounded.Warning
                     },
                     contentDescription = "Health Connect Status",
-                    tint = if (sdkAvailable && granted) {
+                    tint = if (sdkAvailable && allVitalsGranted) {
                         MaterialTheme.colorScheme.secondary
                     } else {
                         MaterialTheme.colorScheme.tertiary
@@ -594,7 +624,8 @@ private fun HealthConnectStatusCard(
                     Text(
                         text = when {
                             !sdkAvailable -> "Health Connect Unavailable"
-                            granted -> "Health Connect Bridge Active"
+                            allVitalsGranted -> "Health Connect Full Vitals Active"
+                            hrGranted -> "Extended Vitals Permission Needed"
                             else -> "Health Connect Permission Needed"
                         },
                         style = MaterialTheme.typography.titleMedium
@@ -602,8 +633,9 @@ private fun HealthConnectStatusCard(
                     Text(
                         text = when {
                             !sdkAvailable -> "Install or update Health Connect from Google Play / System Settings."
-                            granted -> "Authorized to write HeartRateRecord with Pixel Watch 2 metadata."
-                            else -> "Allow PulseBridge to write & verify heart rate records for 3rd-party apps."
+                            allVitalsGranted -> "Authorized for Heart Rate, VO2 Max, Resp Rate, BP, SpO2, Skin Temp & HRV."
+                            hrGranted -> "Heart Rate active. Grant VO2 Max, Resp Rate, BP, SpO2, Skin Temp & HRV permissions."
+                            else -> "Allow PulseBridge to write & verify Watch heart rate and extended vitals."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -618,14 +650,14 @@ private fun HealthConnectStatusCard(
                         .padding(top = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (!granted) {
+                    if (!allVitalsGranted) {
                         Button(
                             onClick = onRequestPermissions,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("grant_hc_permissions_button")
                         ) {
-                            Text("Grant Access")
+                            Text(if (hrGranted) "Grant Vitals" else "Grant Access")
                         }
                     }
                     OutlinedButton(
@@ -659,9 +691,9 @@ private fun PowerEfficiencyExplainerCard() {
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "1. Watch delegates continuous PPG sensing to Health Services PassiveMonitoringClient (MCU batching, zero CPU wakelocks).\n" +
-                    "2. Batches stage in Watch Room DB until 12 samples or 15-min WorkManager window to minimize BLE radio wakeups.\n" +
-                    "3. Phone writes idempotent HeartRateRecord batches (clientRecordId) to Health Connect for third-party fitness apps.",
+                text = "1. Watch delegates continuous PPG sensing to Health Services PassiveMonitoringClient (MCU batching, 15s Eco buckets).\n" +
+                    "2. GZIP-compressed Wearable Assets carry up to 5,000 samples per batch plus Watch R-R HRV & Skin Temp readings in one drain loop.\n" +
+                    "3. Phone writes idempotent HeartRate, VO2 Max, Resp Rate, BP, SpO2, Skin Temp & HRV records to Health Connect.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -672,10 +704,11 @@ private fun PowerEfficiencyExplainerCard() {
 @Composable
 private fun BatchesScreen(
     batches: List<SyncedBatchEntity>,
+    vitals: List<SyncedVitalEntity>,
     onRetryPending: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (batches.isEmpty()) {
+    if (batches.isEmpty() && vitals.isEmpty()) {
         Box(
             modifier = modifier.padding(24.dp),
             contentAlignment = Alignment.Center
@@ -694,7 +727,7 @@ private fun BatchesScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Enable Passive Bridge on your Pixel Watch 2 to start transmitting MCU-batched heart rate samples.",
+                    text = "Enable Passive Bridge on your Pixel Watch 2 or log a vital to begin syncing with Health Connect.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -715,7 +748,7 @@ private fun BatchesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Received Watch Batches (${batches.size})",
+                    text = "HR Batches (${batches.size}) • Vitals (${vitals.size})",
                     style = MaterialTheme.typography.titleLarge
                 )
                 FilledTonalButton(onClick = onRetryPending) {
@@ -724,8 +757,30 @@ private fun BatchesScreen(
             }
         }
 
-        items(batches, key = { it.batchId }) { batch ->
-            BatchCard(batch = batch)
+        if (vitals.isNotEmpty()) {
+            item {
+                Text(
+                    text = "EXTENDED VITALS QUEUE",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            items(vitals, key = { "vital_${it.readingId}" }) { vital ->
+                SyncedVitalQueueCard(vital = vital)
+            }
+        }
+
+        if (batches.isNotEmpty()) {
+            item {
+                Text(
+                    text = "HEART RATE BATCHES",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            items(batches, key = { "hr_${it.batchId}" }) { batch ->
+                BatchCard(batch = batch)
+            }
         }
     }
 }
@@ -826,9 +881,9 @@ private fun HealthConnectInspectorScreen(
                         }
                     }
 
-                    if (!snapshot.permissionsGranted) {
+                    if (!snapshot.permissionsGranted && !snapshot.allVitalsPermissionsGranted) {
                         Text(
-                            text = "Grant Health Connect Heart Rate Read/Write permissions to inspect records exposed to third-party apps.",
+                            text = "Grant Health Connect permissions to inspect heart rate and extended vital records exposed to third-party apps.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -852,12 +907,31 @@ private fun HealthConnectInspectorScreen(
                             MetricColumn("MAX", snapshot.aggregateMaxBpm?.let { "$it bpm" } ?: "--")
                             MetricColumn("SAMPLES", "${snapshot.totalMeasurements}")
                         }
+                        if (!snapshot.allVitalsPermissionsGranted) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(onClick = onRequestPermissions) {
+                                Text("Grant Remaining Vitals Permissions")
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (snapshot.permissionsGranted && snapshot.records.isEmpty()) {
+        if (snapshot.vitalRecords.isNotEmpty()) {
+            item {
+                Text(
+                    text = "EXTENDED VITALS IN HEALTH CONNECT (24H)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            items(snapshot.vitalRecords, key = { "hc_vital_${it.metricType}_${it.id}" }) { vital ->
+                HealthConnectVitalRecordCard(item = vital)
+            }
+        }
+
+        if (snapshot.permissionsGranted && snapshot.records.isEmpty() && snapshot.vitalRecords.isEmpty()) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -865,7 +939,7 @@ private fun HealthConnectInspectorScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "No HeartRateRecord entries in Health Connect over the last 24 hours.",
+                        text = "No HeartRateRecord or extended vital entries in Health Connect over the last 24 hours.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(18.dp)
@@ -874,8 +948,17 @@ private fun HealthConnectInspectorScreen(
             }
         }
 
-        items(snapshot.records, key = { it.id }) { item ->
-            HealthConnectRecordCard(item = item)
+        if (snapshot.records.isNotEmpty()) {
+            item {
+                Text(
+                    text = "HEART RATE RECORDS (24H)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            items(snapshot.records, key = { "hc_hr_${it.id}" }) { item ->
+                HealthConnectRecordCard(item = item)
+            }
         }
     }
 }

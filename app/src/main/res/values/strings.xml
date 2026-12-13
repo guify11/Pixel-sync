@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">PulseBridge</string>
-    <string name="hc_rationale_title">Heart Rate Sync Privacy &amp; Usage</string>
-    <string name="hc_rationale_body">PulseBridge receives passive heart rate batches from your paired Pixel Watch 2 over the encrypted Wearable Data Layer and writes them to Health Connect on this device so your health and fitness apps can read them. No heart rate data leaves your devices or is sent to external servers.</string>
+    <string name="hc_rationale_title">Heart Rate &amp; Vitals Privacy</string>
+    <string name="hc_rationale_body">PulseBridge receives passive heart rate and watch vital batches from your paired Pixel Watch 2 over the encrypted Wearable Data Layer and writes Heart Rate, VO2 Max, Respiratory Rate, Blood Pressure, Oxygen Saturation, Skin Temperature, and HRV records to Health Connect on this device. No health data leaves your devices or is sent to external servers.</string>
 </resources>

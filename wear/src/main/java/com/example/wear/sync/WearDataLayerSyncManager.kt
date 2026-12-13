@@ -10,19 +10,31 @@ import com.example.shared.HeartRateBatchPayload
 import com.example.shared.HeartRatePayloadCodec
 import com.example.shared.HeartRateSamplePayload
 import com.example.shared.HeartRateSyncContract
+import com.example.shared.VitalMetricType
+import com.example.shared.VitalReadingPayload
+import com.example.shared.VitalsBatchPayload
+import com.example.shared.VitalsPayloadCodec
 import com.example.wear.data.WatchHeartRateDatabase
 import com.example.wear.data.WatchPreferencesRepository
 import com.example.wear.data.WearSyncLogEntity
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.wearable.Asset
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 sealed class SyncDispatchResult {
-    data class Dispatched(val batchId: String, val sampleCount: Int) : SyncDispatchResult()
+    data class Dispatched(
+        val batchCount: Int,
+        val sampleCount: Int,
+        val vitalsCount: Int = 0
+    ) : SyncDispatchResult()
+
     data object NoPendingSamples : SyncDispatchResult()
     data object WearableApiUnavailable : SyncDispatchResult()
     data object NoReachableCompanion : SyncDispatchResult()
@@ -30,8 +42,9 @@ sealed class SyncDispatchResult {
 }
 
 /**
- * Transmits queued heart rate samples from Pixel Watch 2 to the companion phone
- * using the Wearable Data Layer API in power-aware batches.
+ * Transmits queued heart rate samples AND extended vitals from Pixel Watch 2
+ * to the companion phone using GZIP-compressed Wearable Assets and drains
+ * the entire pending queue in a single sync pass.
  */
 class WearDataLayerSyncManager(private val context: Context) {
 
@@ -39,8 +52,12 @@ class WearDataLayerSyncManager(private val context: Context) {
     private val prefsRepo by lazy { WatchPreferencesRepository(context.applicationContext) }
 
     suspend fun flushPendingSamples(manualFlush: Boolean): SyncDispatchResult {
-        val pending = db.dao().getPendingSamples(limit = 250)
-        if (pending.isEmpty()) return SyncDispatchResult.NoPendingSamples
+        val dao = db.dao()
+        val initialHrPending = dao.getPendingCount()
+        val pendingVitals = dao.getPendingVitals()
+        if (initialHrPending == 0 && pendingVitals.isEmpty()) {
+            return SyncDispatchResult.NoPendingSamples
+        }
 
         val gmsAvailability = GoogleApiAvailability.getInstance()
             .isGooglePlayServicesAvailable(context)
@@ -62,64 +79,152 @@ class WearDataLayerSyncManager(private val context: Context) {
 
             val reachableNodes = capabilityInfo.nodes
             if (reachableNodes.isEmpty() && !manualFlush) {
-                // Keep samples queued locally in Room until phone Bluetooth link is back
-                // to avoid unnecessary Data Layer cloud wakeups while disconnected.
-                Log.d(TAG, "Companion phone unreachable; deferring ${pending.size} samples")
+                Log.d(
+                    TAG,
+                    "Companion phone unreachable; deferring $initialHrPending HR + ${pendingVitals.size} vitals"
+                )
                 return SyncDispatchResult.NoReachableCompanion
             }
 
             val localNodeId = runCatching { nodeClient.localNode.await().id }.getOrDefault("watch")
-            val batchId = UUID.randomUUID().toString()
-            val nowMs = System.currentTimeMillis()
             val powerMode = resolvePowerMode(manualFlush)
 
-            val payload = HeartRateBatchPayload(
-                batchId = batchId,
-                deviceModel = HeartRateSyncContract.DEVICE_MODEL_PIXEL_WATCH_2,
-                sourceNodeId = localNodeId,
-                createdEpochMs = nowMs,
-                powerMode = powerMode,
-                samples = pending.map {
-                    HeartRateSamplePayload(
-                        timestampEpochMs = it.timestampEpochMs,
-                        bpm = it.bpm,
-                        accuracyStatus = it.accuracyStatus
+            var totalBatchesSent = 0
+            var totalSamplesSent = 0
+            var totalVitalsSent = 0
+
+            // 1. Drain all pending Heart Rate samples in compressed 5,000-sample chunks
+            while (true) {
+                currentCoroutineContext().ensureActive()
+
+                val chunk = dao.getPendingSamples(
+                    limit = HeartRateSyncContract.MAX_SAMPLES_PER_TRANSFER_BATCH
+                )
+                if (chunk.isEmpty()) break
+
+                val batchId = UUID.randomUUID().toString()
+                val nowMs = System.currentTimeMillis()
+
+                val payload = HeartRateBatchPayload(
+                    batchId = batchId,
+                    deviceModel = HeartRateSyncContract.DEVICE_MODEL_PIXEL_WATCH_2,
+                    sourceNodeId = localNodeId,
+                    createdEpochMs = nowMs,
+                    powerMode = powerMode,
+                    samples = chunk.map {
+                        HeartRateSamplePayload(
+                            timestampEpochMs = it.timestampEpochMs,
+                            bpm = it.bpm,
+                            accuracyStatus = it.accuracyStatus
+                        )
+                    }
+                )
+
+                val gzipBytes = HeartRatePayloadCodec.compressBatch(payload)
+                val asset = Asset.createFromBytes(gzipBytes)
+
+                val request = PutDataMapRequest
+                    .create("${HeartRateSyncContract.PATH_HEART_RATE_BATCH}/$batchId")
+                    .apply {
+                        dataMap.putAsset(HeartRateSyncContract.KEY_BATCH_PAYLOAD_GZIP_ASSET, asset)
+                        dataMap.putLong(HeartRateSyncContract.KEY_SENT_TIMESTAMP_MS, nowMs)
+                    }
+                    .asPutDataRequest()
+                    .apply {
+                        if (manualFlush && totalBatchesSent == 0) {
+                            setUrgent()
+                        }
+                    }
+
+                dataClient.putDataItem(request).await()
+
+                chunk.map { it.id }.chunked(900).forEach { idSlice ->
+                    dao.markSamplesBatched(idSlice, batchId)
+                }
+
+                dao.insertSyncLog(
+                    WearSyncLogEntity(
+                        batchId = batchId,
+                        sampleCount = chunk.size,
+                        sentEpochMs = nowMs,
+                        acknowledged = false,
+                        powerMode = powerMode
+                    )
+                )
+
+                totalBatchesSent++
+                totalSamplesSent += chunk.size
+                prefsRepo.recordSyncTimestamp(nowMs)
+
+                Log.i(
+                    TAG,
+                    "Dispatched compressed HR batch $batchId (${chunk.size} samples, ${gzipBytes.size}B gzip)"
+                )
+            }
+
+            // 2. Flush queued extended vitals (VO2 max, Resp Rate, BP, SpO2, Skin Temp, HRV)
+            val vitalsToSend = dao.getPendingVitals()
+            if (vitalsToSend.isNotEmpty()) {
+                val vitalsBatchId = UUID.randomUUID().toString()
+                val nowMs = System.currentTimeMillis()
+                val mappedReadings = vitalsToSend.mapNotNull { entity ->
+                    val metricType = runCatching { VitalMetricType.valueOf(entity.metricType) }
+                        .getOrNull() ?: return@mapNotNull null
+                    VitalReadingPayload(
+                        readingId = entity.readingId,
+                        metricType = metricType,
+                        timestampEpochMs = entity.timestampEpochMs,
+                        endTimestampEpochMs = entity.endTimestampEpochMs,
+                        primaryValue = entity.primaryValue,
+                        secondaryValue = entity.secondaryValue,
+                        sourceLabel = entity.sourceLabel
                     )
                 }
-            )
 
-            val json = HeartRatePayloadCodec.encodeBatch(payload)
-            val request = PutDataMapRequest
-                .create("${HeartRateSyncContract.PATH_HEART_RATE_BATCH}/$batchId")
-                .apply {
-                    dataMap.putString(HeartRateSyncContract.KEY_BATCH_PAYLOAD_JSON, json)
-                    dataMap.putLong(HeartRateSyncContract.KEY_SENT_TIMESTAMP_MS, nowMs)
+                if (mappedReadings.isNotEmpty()) {
+                    val vitalsPayload = VitalsBatchPayload(
+                        batchId = vitalsBatchId,
+                        deviceModel = HeartRateSyncContract.DEVICE_MODEL_PIXEL_WATCH_2,
+                        sourceNodeId = localNodeId,
+                        createdEpochMs = nowMs,
+                        readings = mappedReadings
+                    )
+                    val gzipBytes = VitalsPayloadCodec.compressBatch(vitalsPayload)
+                    val asset = Asset.createFromBytes(gzipBytes)
+
+                    val request = PutDataMapRequest
+                        .create("${HeartRateSyncContract.PATH_VITALS_BATCH}/$vitalsBatchId")
+                        .apply {
+                            dataMap.putAsset(HeartRateSyncContract.KEY_VITALS_PAYLOAD_GZIP_ASSET, asset)
+                            dataMap.putLong(HeartRateSyncContract.KEY_SENT_TIMESTAMP_MS, nowMs)
+                        }
+                        .asPutDataRequest()
+                        .apply {
+                            if (manualFlush) setUrgent()
+                        }
+
+                    dataClient.putDataItem(request).await()
+                    dao.markVitalsBatched(vitalsToSend.map { it.readingId }, vitalsBatchId)
+                    totalBatchesSent++
+                    totalVitalsSent = mappedReadings.size
+                    prefsRepo.recordSyncTimestamp(nowMs)
+                    Log.i(TAG, "Dispatched vitals batch $vitalsBatchId (${mappedReadings.size} readings)")
                 }
-                .asPutDataRequest()
-                .apply {
-                    if (manualFlush) {
-                        setUrgent()
-                    }
-                }
+            }
 
-            dataClient.putDataItem(request).await()
+            dao.pruneOldSyncedSamples(System.currentTimeMillis() - 86_400_000L)
 
-            db.dao().markSamplesBatched(pending.map { it.id }, batchId)
-            db.dao().insertSyncLog(
-                WearSyncLogEntity(
-                    batchId = batchId,
-                    sampleCount = pending.size,
-                    sentEpochMs = nowMs,
-                    acknowledged = false,
-                    powerMode = powerMode
+            if (totalSamplesSent == 0 && totalVitalsSent == 0) {
+                SyncDispatchResult.NoPendingSamples
+            } else {
+                SyncDispatchResult.Dispatched(
+                    batchCount = totalBatchesSent,
+                    sampleCount = totalSamplesSent,
+                    vitalsCount = totalVitalsSent
                 )
-            )
-            prefsRepo.recordSyncTimestamp(nowMs)
-
-            Log.i(TAG, "Dispatched batch $batchId (${pending.size} samples, mode=$powerMode)")
-            SyncDispatchResult.Dispatched(batchId = batchId, sampleCount = pending.size)
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to dispatch heart rate batch", e)
+            Log.e(TAG, "Failed to dispatch heart rate & vitals batches", e)
             SyncDispatchResult.Error(e.message ?: "Wear Data Layer sync error")
         }
     }

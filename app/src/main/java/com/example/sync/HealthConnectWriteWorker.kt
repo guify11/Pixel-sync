@@ -13,6 +13,8 @@ import com.example.data.PhoneHeartRateDatabase
 import com.example.health.HealthConnectRepository
 import com.example.health.HealthConnectWriteOutcome
 import com.example.shared.HeartRatePayloadCodec
+import com.example.shared.VitalMetricType
+import com.example.shared.VitalReadingPayload
 import java.util.concurrent.TimeUnit
 
 class HealthConnectWriteWorker(
@@ -23,12 +25,13 @@ class HealthConnectWriteWorker(
     override suspend fun doWork(): Result {
         val dao = PhoneHeartRateDatabase.getInstance(applicationContext).dao()
         val hcRepo = HealthConnectRepository(applicationContext)
-        val unwritten = dao.getUnwrittenBatches()
-        if (unwritten.isEmpty()) return Result.success()
+        val unwrittenBatches = dao.getUnwrittenBatches()
+        val unwrittenVitals = dao.getUnwrittenVitals()
+        if (unwrittenBatches.isEmpty() && unwrittenVitals.isEmpty()) return Result.success()
 
         var shouldRetry = false
 
-        for (entity in unwritten) {
+        for (entity in unwrittenBatches) {
             val payload = HeartRatePayloadCodec.decodeBatch(entity.payloadJson)
             if (payload == null) {
                 dao.updateBatchStatus(
@@ -41,11 +44,7 @@ class HealthConnectWriteWorker(
 
             when (val outcome = hcRepo.writeHeartRateBatch(payload)) {
                 is HealthConnectWriteOutcome.Success -> {
-                    dao.updateBatchStatus(
-                        entity.batchId,
-                        HealthConnectSyncStatus.WRITTEN,
-                        null
-                    )
+                    dao.updateBatchStatus(entity.batchId, HealthConnectSyncStatus.WRITTEN, null)
                 }
 
                 HealthConnectWriteOutcome.PermissionsMissing -> {
@@ -57,7 +56,8 @@ class HealthConnectWriteWorker(
                     shouldRetry = true
                 }
 
-                HealthConnectWriteOutcome.SdkUnavailable -> {
+                HealthConnectWriteOutcome.SdkUnavailable,
+                HealthConnectWriteOutcome.FeatureUnsupported -> {
                     dao.updateBatchStatus(
                         entity.batchId,
                         HealthConnectSyncStatus.FAILED,
@@ -84,7 +84,73 @@ class HealthConnectWriteWorker(
             }
         }
 
-        Log.d(TAG, "Processed ${unwritten.size} pending batches (shouldRetry=$shouldRetry)")
+        for (vital in unwrittenVitals) {
+            val metricType = runCatching { VitalMetricType.valueOf(vital.metricType) }.getOrNull()
+            if (metricType == null) {
+                dao.updateVitalStatus(
+                    vital.readingId,
+                    HealthConnectSyncStatus.FAILED,
+                    "Unknown vital metric type"
+                )
+                continue
+            }
+
+            val payload = VitalReadingPayload(
+                readingId = vital.readingId,
+                metricType = metricType,
+                timestampEpochMs = vital.timestampEpochMs,
+                endTimestampEpochMs = vital.endTimestampEpochMs,
+                primaryValue = vital.primaryValue,
+                secondaryValue = vital.secondaryValue,
+                sourceLabel = vital.sourceLabel
+            )
+
+            when (val outcome = hcRepo.writeVitalReading(payload, vital.deviceModel)) {
+                is HealthConnectWriteOutcome.Success -> {
+                    dao.updateVitalStatus(vital.readingId, HealthConnectSyncStatus.WRITTEN, null)
+                }
+
+                HealthConnectWriteOutcome.PermissionsMissing -> {
+                    dao.updateVitalStatus(
+                        vital.readingId,
+                        HealthConnectSyncStatus.PERMISSION_REQUIRED,
+                        "Grant ${metricType.displayLabel} permission"
+                    )
+                    shouldRetry = true
+                }
+
+                HealthConnectWriteOutcome.FeatureUnsupported -> {
+                    dao.updateVitalStatus(
+                        vital.readingId,
+                        HealthConnectSyncStatus.FEATURE_UNSUPPORTED,
+                        "Health Connect feature unsupported on this OS"
+                    )
+                }
+
+                HealthConnectWriteOutcome.SdkUnavailable,
+                HealthConnectWriteOutcome.EmptyPayload -> {
+                    dao.updateVitalStatus(
+                        vital.readingId,
+                        HealthConnectSyncStatus.FAILED,
+                        "Health Connect unavailable or invalid vital"
+                    )
+                }
+
+                is HealthConnectWriteOutcome.Failure -> {
+                    dao.updateVitalStatus(
+                        vital.readingId,
+                        HealthConnectSyncStatus.FAILED,
+                        outcome.reason
+                    )
+                    shouldRetry = true
+                }
+            }
+        }
+
+        Log.d(
+            TAG,
+            "Processed ${unwrittenBatches.size} HR batches & ${unwrittenVitals.size} vitals (shouldRetry=$shouldRetry)"
+        )
         return if (shouldRetry) Result.retry() else Result.success()
     }
 

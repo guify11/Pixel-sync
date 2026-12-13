@@ -20,8 +20,10 @@ import androidx.compose.foundation.rememberOverscrollEffect
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -126,6 +128,14 @@ fun WearAppScreen(viewModel: WearViewModel = viewModel()) {
             }
         },
         onToggleBatterySaver = viewModel::setBatterySaverBatching,
+        onMeasureSpotHrv = {
+            if (!state.hasForegroundPermission) {
+                foregroundPermissionLauncher.launch(WatchPermissions.foregroundHeartRatePermission())
+            } else {
+                viewModel.measureSpotHrv()
+            }
+        },
+        onMeasureSpotSkinTemp = viewModel::measureSpotSkinTemp,
         onSyncNow = viewModel::syncNow
     )
 }
@@ -136,6 +146,8 @@ private fun WearMonitorContent(
     onToggleMonitoring: (Boolean) -> Unit,
     onRequestPermissions: () -> Unit,
     onToggleBatterySaver: (Boolean) -> Unit,
+    onMeasureSpotHrv: () -> Unit,
+    onMeasureSpotSkinTemp: () -> Unit,
     onSyncNow: () -> Unit
 ) {
     AppScaffold(modifier = Modifier.background(MaterialTheme.colorScheme.background)) {
@@ -206,7 +218,7 @@ private fun WearMonitorContent(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Queued: ${state.pendingSampleCount} • Total: ${state.totalCapturedSamples}",
+                                text = "HR: ${state.pendingSampleCount} • Vitals: ${state.pendingVitalsCount}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -288,7 +300,7 @@ private fun WearMonitorContent(
                         label = { Text("Eco Radio Batch", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = {
                             Text(
-                                text = if (state.batterySaverBatching) "12-sample BLE defer" else "4-sample fast sync",
+                                text = if (state.batterySaverBatching) "15s bucket • BLE defer" else "5s bucket • fast sync",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -305,6 +317,70 @@ private fun WearMonitorContent(
                             .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding)
                             .fillMaxWidth()
                             .testTag("wear_eco_switch")
+                    )
+                }
+
+                item {
+                    Button(
+                        onClick = onMeasureSpotHrv,
+                        enabled = !state.isMeasuringSpotVital &&
+                            (state.vitalSensorCapabilities.hasHeartBeatRriSensor || !state.hasForegroundPermission),
+                        label = { Text("Spot HRV (22s)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        secondaryLabel = {
+                            Text(
+                                text = when {
+                                    state.isMeasuringSpotVital -> "Sampling beats..."
+                                    !state.hasForegroundPermission -> "Needs HR permission"
+                                    state.vitalSensorCapabilities.hasHeartBeatRriSensor -> "R-R RMSSD sensor"
+                                    else -> "Sensor unavailable"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.MonitorHeart,
+                                contentDescription = "Measure Spot HRV"
+                            )
+                        },
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .transformedHeight(this, transformationSpec)
+                            .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding)
+                            .fillMaxWidth()
+                            .testTag("wear_spot_hrv_button")
+                    )
+                }
+
+                item {
+                    Button(
+                        onClick = onMeasureSpotSkinTemp,
+                        enabled = !state.isMeasuringSpotVital && state.vitalSensorCapabilities.hasSkinTemperatureSensor,
+                        label = { Text("Spot Skin Temp", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        secondaryLabel = {
+                            Text(
+                                text = when {
+                                    state.isMeasuringSpotVital -> "Reading temp..."
+                                    state.vitalSensorCapabilities.hasSkinTemperatureSensor -> "Wrist temp sensor"
+                                    else -> "Vendor restricted"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Thermostat,
+                                contentDescription = "Measure Skin Temperature"
+                            )
+                        },
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .transformedHeight(this, transformationSpec)
+                            .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding)
+                            .fillMaxWidth()
+                            .testTag("wear_spot_skin_temp_button")
                     )
                 }
 
@@ -328,8 +404,10 @@ private fun WearMonitorContent(
                             false -> "Unsupported"
                             null -> "Checking..."
                         }
+                        val rriLabel = if (state.vitalSensorCapabilities.hasHeartBeatRriSensor) "Ready" else "Restricted"
+                        val tempLabel = if (state.vitalSensorCapabilities.hasSkinTemperatureSensor) "Ready" else "Restricted"
                         Text(
-                            text = "Passive Sensor: $hwSupport\nLast BLE Sync: $lastSyncLabel",
+                            text = "Passive HR: $hwSupport\nR-R HRV: $rriLabel • Temp: $tempLabel\nLast BLE Sync: $lastSyncLabel",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

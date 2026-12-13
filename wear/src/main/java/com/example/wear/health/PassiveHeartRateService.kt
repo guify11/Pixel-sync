@@ -6,6 +6,8 @@ import androidx.health.services.client.PassiveListenerService
 import androidx.health.services.client.data.DataPointContainer
 import androidx.health.services.client.data.DataType
 import androidx.health.services.client.data.HeartRateAccuracy
+import com.example.shared.HeartRatePayloadCodec
+import com.example.shared.HeartRateSamplePayload
 import com.example.shared.HeartRateSyncContract
 import com.example.wear.data.QueuedSampleEntity
 import com.example.wear.data.WatchHeartRateDatabase
@@ -22,6 +24,8 @@ import java.time.Instant
 /**
  * Bound by Health Services only when a hardware-buffered batch of heart rate
  * samples is ready, keeping CPU and Bluetooth radio asleep in between batches.
+ * Downsamples dense sensor streams into fixed time buckets (15s Eco / 5s Standard)
+ * so overnight logging stays compact (~1,920 samples/8h instead of 144,000+).
  */
 class PassiveHeartRateService : PassiveListenerService() {
 
@@ -35,7 +39,7 @@ class PassiveHeartRateService : PassiveListenerService() {
             System.currentTimeMillis() - SystemClock.elapsedRealtime()
         )
 
-        val validSamples = heartRatePoints.mapNotNull { point ->
+        val rawValidSamples = heartRatePoints.mapNotNull { point ->
             val accuracyStatus = (point.accuracy as? HeartRateAccuracy)?.sensorStatus
             val accuracyCode = when (accuracyStatus) {
                 HeartRateAccuracy.SensorStatus.ACCURACY_HIGH -> 3
@@ -48,7 +52,6 @@ class PassiveHeartRateService : PassiveListenerService() {
                 else -> 1
             }
 
-            // Skip off-body / invalid zero BPM samples to preserve battery and data quality
             if (accuracyStatus == HeartRateAccuracy.SensorStatus.NO_CONTACT ||
                 point.value !in HeartRateSyncContract.MIN_VALID_BPM..HeartRateSyncContract.MAX_VALID_BPM
             ) {
@@ -56,24 +59,45 @@ class PassiveHeartRateService : PassiveListenerService() {
             }
 
             val sampleEpochMs = point.getTimeInstant(bootInstant).toEpochMilli()
-            QueuedSampleEntity(
+            HeartRateSamplePayload(
                 timestampEpochMs = sampleEpochMs,
                 bpm = point.value,
-                accuracyStatus = accuracyCode,
-                synced = false
+                accuracyStatus = accuracyCode
             )
         }
 
-        if (validSamples.isEmpty()) return
+        if (rawValidSamples.isEmpty()) return
 
         serviceScope.launch {
             val db = WatchHeartRateDatabase.getInstance(applicationContext)
             val dao = db.dao()
-            dao.insertSamples(validSamples)
 
             val prefsRepo = WatchPreferencesRepository(applicationContext)
-            prefsRepo.incrementCapturedSamples(validSamples.size)
             val prefs = prefsRepo.preferencesFlow.first()
+            val bucketIntervalMs = if (prefs.batterySaverBatching) {
+                HeartRateSyncContract.ECO_SAMPLE_BUCKET_MS
+            } else {
+                HeartRateSyncContract.STANDARD_SAMPLE_BUCKET_MS
+            }
+
+            val lastBucket = (dao.getLatestTimestampEpochMs() ?: -1L) / bucketIntervalMs
+            val downsampled = HeartRatePayloadCodec
+                .downsampleByInterval(rawValidSamples, bucketIntervalMs)
+                .filter { (it.timestampEpochMs / bucketIntervalMs) > lastBucket }
+
+            if (downsampled.isEmpty()) return@launch
+
+            val entities = downsampled.map { sample ->
+                QueuedSampleEntity(
+                    timestampEpochMs = sample.timestampEpochMs,
+                    bpm = sample.bpm,
+                    accuracyStatus = sample.accuracyStatus,
+                    synced = false
+                )
+            }
+
+            dao.insertSamples(entities)
+            prefsRepo.incrementCapturedSamples(entities.size)
 
             val pendingCount = dao.getPendingCount()
             val threshold = if (prefs.batterySaverBatching) {
@@ -82,7 +106,10 @@ class PassiveHeartRateService : PassiveListenerService() {
                 4
             }
 
-            Log.d(TAG, "Queued ${validSamples.size} HR samples (pending=$pendingCount, threshold=$threshold)")
+            Log.d(
+                TAG,
+                "Bucketed ${rawValidSamples.size} raw -> ${entities.size} stored (pending=$pendingCount, bucketMs=$bucketIntervalMs)"
+            )
 
             if (pendingCount >= threshold) {
                 SyncHeartRateWorker.enqueueImmediateBatchSync(applicationContext, manualFlush = false)

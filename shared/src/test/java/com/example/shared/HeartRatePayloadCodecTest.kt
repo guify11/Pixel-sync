@@ -3,6 +3,7 @@ package com.example.shared
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeartRatePayloadCodecTest {
@@ -26,6 +27,54 @@ class HeartRatePayloadCodecTest {
         assertNotNull(decoded)
         assertEquals("batch-001", decoded?.batchId)
         assertEquals(2, decoded?.samples?.size)
+    }
+
+    @Test
+    fun `gzip compress and decompress roundtrip shrinks large payloads`() {
+        val samples = List(2_000) { idx ->
+            HeartRateSamplePayload(
+                timestampEpochMs = 1_700_000_000_000L + (idx * 15_000L),
+                bpm = 62.0 + (idx % 25),
+                accuracyStatus = 3
+            )
+        }
+        val batch = HeartRateBatchPayload(
+            batchId = "gzip-2000",
+            deviceModel = HeartRateSyncContract.DEVICE_MODEL_PIXEL_WATCH_2,
+            sourceNodeId = "watch-node-1",
+            createdEpochMs = 1_700_000_000_000L,
+            powerMode = HeartRateSyncContract.POWER_MODE_PASSIVE_MCU_BATCH,
+            samples = samples
+        )
+
+        val rawJsonBytes = HeartRatePayloadCodec.encodeBatch(batch).toByteArray(Charsets.UTF_8)
+        val compressed = HeartRatePayloadCodec.compressBatch(batch)
+        assertTrue(compressed.size < rawJsonBytes.size / 4)
+
+        val decoded = HeartRatePayloadCodec.decompressBatch(compressed)
+        assertNotNull(decoded)
+        assertEquals(2_000, decoded?.samples?.size)
+        assertEquals("gzip-2000", decoded?.batchId)
+    }
+
+    @Test
+    fun `downsampleByInterval collapses dense sub-second readings into 15s buckets`() {
+        // Simulate 60 seconds at 4 Hz (240 samples) -> should collapse to 4 buckets (15s each)
+        val denseSamples = List(240) { idx ->
+            HeartRateSamplePayload(
+                timestampEpochMs = 1_700_000_010_000L + (idx * 250L),
+                bpm = 70.0 + (idx % 4),
+                accuracyStatus = 3
+            )
+        }
+
+        val bucketed = HeartRatePayloadCodec.downsampleByInterval(
+            samples = denseSamples,
+            bucketIntervalMs = HeartRateSyncContract.ECO_SAMPLE_BUCKET_MS
+        )
+
+        assertTrue(bucketed.size in 4..5)
+        assertTrue(bucketed.all { it.bpm in 70.0..73.0 })
     }
 
     @Test

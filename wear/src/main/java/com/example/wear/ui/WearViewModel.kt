@@ -1,6 +1,9 @@
 package com.example.wear.ui
 
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.wear.data.QueuedSampleEntity
@@ -8,6 +11,7 @@ import com.example.wear.data.QueuedVitalEntity
 import com.example.wear.data.WatchHeartRateDatabase
 import com.example.wear.data.WatchPreferencesRepository
 import com.example.wear.data.WearSyncLogEntity
+import com.example.wear.health.HeartRateIngestor
 import com.example.wear.health.PassiveMonitoringManager
 import com.example.wear.health.WatchPermissions
 import com.example.wear.health.WatchVitalSensorCapabilities
@@ -15,27 +19,30 @@ import com.example.wear.health.WearVitalsSensorProber
 import com.example.wear.sync.SyncDispatchResult
 import com.example.wear.sync.SyncHeartRateWorker
 import com.example.wear.sync.WearDataLayerSyncManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class WearUiState(
     val monitoringEnabled: Boolean = false,
     val batterySaverBatching: Boolean = true,
     val supportsPassiveHeartRate: Boolean? = null,
-    val vitalSensorCapabilities: WatchVitalSensorCapabilities = WatchVitalSensorCapabilities(
-        hasHeartBeatRriSensor = false,
-        hasSkinTemperatureSensor = false,
-        hasVendorSpO2Sensor = false,
-        hasVendorRespiratorySensor = false
-    ),
+    val supportsMeasureHeartRate: Boolean? = null,
+    val vitalSensorCapabilities: WatchVitalSensorCapabilities = WatchVitalSensorCapabilities(),
     val hasForegroundPermission: Boolean = false,
+    val hasAllForegroundVitalsPermission: Boolean = false,
     val hasBackgroundPermission: Boolean = false,
+    val missingPermissionsCount: Int = 0,
     val pendingSampleCount: Int = 0,
     val pendingVitalsCount: Int = 0,
+    val liveBpm: Double? = null,
     val latestSample: QueuedSampleEntity? = null,
     val totalCapturedSamples: Long = 0L,
     val lastSyncEpochMs: Long = 0L,
@@ -55,54 +62,65 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
     private val syncManager = WearDataLayerSyncManager(context)
 
     private val supportsHrState = MutableStateFlow<Boolean?>(null)
+    private val supportsMeasureHrState = MutableStateFlow<Boolean?>(null)
     private val vitalCapsState = MutableStateFlow(sensorProber.probeCapabilities())
-    private val permissionState = MutableStateFlow(
-        WatchPermissions.hasForegroundPermission(context) to
-            WatchPermissions.hasBackgroundPermission(context)
-    )
+    private val permissionState = MutableStateFlow(readPermissionSnapshot())
+    private val liveBpmState = MutableStateFlow<Double?>(null)
     private val statusMessageState = MutableStateFlow("Passive MCU batching ready")
     private val isSyncingState = MutableStateFlow(false)
     private val isMeasuringSpotState = MutableStateFlow(false)
 
-    val uiState: StateFlow<WearUiState> = combine(
+    private val coreSummaryFlow = combine(
         prefsRepo.preferencesFlow,
         db.dao().observePendingCount(),
         db.dao().observePendingVitalsCount(),
         db.dao().observeLatestSample(),
-        db.dao().observeRecentSyncLogs(),
+        db.dao().observeRecentSyncLogs()
+    ) { prefs, pendingCount, pendingVitals, latestSample, logs ->
+        CoreSummary(prefs, pendingCount, pendingVitals, latestSample, logs)
+    }
+
+    private val hwSupportFlow = combine(
         supportsHrState,
+        supportsMeasureHrState,
         vitalCapsState,
-        permissionState,
+        permissionState
+    ) { passiveHr, measureHr, vitalCaps, perms ->
+        HwSnapshot(passiveHr, measureHr, vitalCaps, perms)
+    }
+
+    val uiState: StateFlow<WearUiState> = combine(
+        coreSummaryFlow,
+        hwSupportFlow,
+        liveBpmState,
         statusMessageState,
         isSyncingState,
         isMeasuringSpotState
     ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        val prefs = values[0] as com.example.wear.data.WatchMonitorPreferences
-        val pendingCount = values[1] as Int
-        val pendingVitals = values[2] as Int
-        val latestSample = values[3] as QueuedSampleEntity?
-        val logs = values[4] as List<WearSyncLogEntity>
-        val supportsHr = values[5] as Boolean?
-        val vitalCaps = values[6] as WatchVitalSensorCapabilities
-        val perms = values[7] as Pair<Boolean, Boolean>
-        val statusMsg = values[8] as String
-        val syncing = values[9] as Boolean
-        val measuringSpot = values[10] as Boolean
+        val core = values[0] as CoreSummary
+        val hw = values[1] as HwSnapshot
+        val liveBpm = values[2] as Double?
+        val statusMsg = values[3] as String
+        val syncing = values[4] as Boolean
+        val measuringSpot = values[5] as Boolean
 
         WearUiState(
-            monitoringEnabled = prefs.monitoringEnabled,
-            batterySaverBatching = prefs.batterySaverBatching,
-            supportsPassiveHeartRate = supportsHr,
-            vitalSensorCapabilities = vitalCaps,
-            hasForegroundPermission = perms.first,
-            hasBackgroundPermission = perms.second,
-            pendingSampleCount = pendingCount,
-            pendingVitalsCount = pendingVitals,
-            latestSample = latestSample,
-            totalCapturedSamples = prefs.totalCapturedSamples,
-            lastSyncEpochMs = prefs.lastSyncEpochMs,
-            recentSyncLogs = logs,
+            monitoringEnabled = core.prefs.monitoringEnabled,
+            batterySaverBatching = core.prefs.batterySaverBatching,
+            supportsPassiveHeartRate = hw.supportsPassiveHr,
+            supportsMeasureHeartRate = hw.supportsMeasureHr,
+            vitalSensorCapabilities = hw.vitalCaps,
+            hasForegroundPermission = hw.perms.hasCoreHr,
+            hasAllForegroundVitalsPermission = hw.perms.hasAllFgVitals,
+            hasBackgroundPermission = hw.perms.hasBackground,
+            missingPermissionsCount = hw.perms.missingCount,
+            pendingSampleCount = core.pendingCount,
+            pendingVitalsCount = core.pendingVitals,
+            liveBpm = liveBpm,
+            latestSample = core.latestSample,
+            totalCapturedSamples = core.prefs.totalCapturedSamples,
+            lastSyncEpochMs = core.prefs.lastSyncEpochMs,
+            recentSyncLogs = core.logs,
             statusMessage = statusMsg,
             isSyncing = syncing,
             isMeasuringSpotVital = measuringSpot
@@ -118,12 +136,49 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshEnvironment() {
-        permissionState.value = WatchPermissions.hasForegroundPermission(context) to
-            WatchPermissions.hasBackgroundPermission(context)
+        permissionState.value = readPermissionSnapshot()
         vitalCapsState.value = sensorProber.probeCapabilities()
 
         viewModelScope.launch {
             supportsHrState.value = passiveManager.supportsPassiveHeartRate()
+            supportsMeasureHrState.value = passiveManager.supportsMeasureHeartRate()
+
+            val prefs = prefsRepo.preferencesFlow.first()
+            if (prefs.monitoringEnabled && WatchPermissions.hasAllRequiredPermissions(context)) {
+                passiveManager.registerPassiveHeartRate()
+                SyncHeartRateWorker.schedulePeriodicSync(context)
+                startForegroundLiveHeartRate()
+            }
+        }
+    }
+
+    fun startForegroundLiveHeartRate() {
+        if (!WatchPermissions.hasForegroundPermission(context)) return
+        viewModelScope.launch {
+            val prefs = prefsRepo.preferencesFlow.first()
+            if (!prefs.monitoringEnabled) return@launch
+            passiveManager.startForegroundLiveHeartRate(
+                onDataPoints = { container ->
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val latest = HeartRateIngestor.ingestDataPoints(
+                            context = context,
+                            dataPoints = container,
+                            triggerImmediateSync = true
+                        )
+                        if (latest != null) {
+                            liveBpmState.value = latest
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    fun stopForegroundLiveHeartRate() {
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                passiveManager.stopForegroundLiveHeartRate()
+            }
         }
     }
 
@@ -139,6 +194,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                         prefsRepo.setMonitoringEnabled(true)
                         SyncHeartRateWorker.schedulePeriodicSync(context)
                         statusMessageState.value = "MCU passive monitoring active"
+                        startForegroundLiveHeartRate()
                     },
                     onFailure = { err ->
                         statusMessageState.value = err.message ?: "Failed to register listener"
@@ -148,6 +204,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 passiveManager.unregisterPassiveHeartRate()
                 prefsRepo.setMonitoringEnabled(false)
                 SyncHeartRateWorker.cancelPeriodicSync(context)
+                liveBpmState.value = null
                 statusMessageState.value = "Monitoring paused"
             }
         }
@@ -189,7 +246,11 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 statusMessageState.value = "HRV ${reading.primaryValue} ms queued"
                 syncNow()
             } else {
-                statusMessageState.value = "Beat-to-beat sensor unavailable"
+                statusMessageState.value = if (vitalCapsState.value.hasHeartBeatRriSensor) {
+                    "Keep wrist still for 22s to capture R-R beats"
+                } else {
+                    "Firmware restricts raw IBI sensor; log HRV on Phone"
+                }
             }
             isMeasuringSpotState.value = false
         }
@@ -197,6 +258,15 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
 
     fun measureSpotSkinTemp() {
         if (isMeasuringSpotState.value) return
+        if (Build.VERSION.SDK_INT >= 36 &&
+            ContextCompat.checkSelfPermission(
+                context,
+                WatchPermissions.PERMISSION_READ_SKIN_TEMPERATURE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            statusMessageState.value = "Grant Skin Temp permission first"
+            return
+        }
         viewModelScope.launch {
             isMeasuringSpotState.value = true
             statusMessageState.value = "Reading skin temp..."
@@ -216,7 +286,8 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 statusMessageState.value = "Skin Δ${reading.primaryValue}°C queued"
                 syncNow()
             } else {
-                statusMessageState.value = "Skin temp sensor restricted"
+                statusMessageState.value =
+                    "Firmware restricts raw skin temp sensor; log on Phone"
             }
             isMeasuringSpotState.value = false
         }
@@ -243,4 +314,40 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
             isSyncingState.value = false
         }
     }
+
+    private fun readPermissionSnapshot(): PermissionSnapshot {
+        return PermissionSnapshot(
+            hasCoreHr = WatchPermissions.hasForegroundPermission(context),
+            hasAllFgVitals = WatchPermissions.hasAllForegroundVitalPermissions(context),
+            hasBackground = WatchPermissions.hasBackgroundPermission(context),
+            missingCount = WatchPermissions.missingPermissionCount(context)
+        )
+    }
+
+    override fun onCleared() {
+        stopForegroundLiveHeartRate()
+        super.onCleared()
+    }
+
+    private data class PermissionSnapshot(
+        val hasCoreHr: Boolean,
+        val hasAllFgVitals: Boolean,
+        val hasBackground: Boolean,
+        val missingCount: Int
+    )
+
+    private data class CoreSummary(
+        val prefs: com.example.wear.data.WatchMonitorPreferences,
+        val pendingCount: Int,
+        val pendingVitals: Int,
+        val latestSample: QueuedSampleEntity?,
+        val logs: List<WearSyncLogEntity>
+    )
+
+    private data class HwSnapshot(
+        val supportsPassiveHr: Boolean?,
+        val supportsMeasureHr: Boolean?,
+        val vitalCaps: WatchVitalSensorCapabilities,
+        val perms: PermissionSnapshot
+    )
 }

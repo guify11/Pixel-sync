@@ -25,14 +25,23 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
@@ -90,52 +99,96 @@ class WearMainActivity : ComponentActivity() {
 @Composable
 fun WearAppScreen(viewModel: WearViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var didAutoPrompt by rememberSaveable { mutableStateOf(false) }
 
     val backgroundPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshEnvironment()
-        if (WatchPermissions.hasAllRequiredPermissions(viewModel.getApplication())) {
+        if (WatchPermissions.hasAllRequiredPermissions(context)) {
             viewModel.setMonitoringEnabled(true)
         }
     }
 
-    val foregroundPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
+    val foregroundPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
         viewModel.refreshEnvironment()
-        if (granted && !WatchPermissions.hasBackgroundPermission(viewModel.getApplication())) {
+        if (WatchPermissions.hasForegroundPermission(context) &&
+            !WatchPermissions.hasBackgroundPermission(context)
+        ) {
             backgroundPermissionLauncher.launch(WatchPermissions.backgroundHeartRatePermission())
+        } else if (WatchPermissions.hasAllRequiredPermissions(context)) {
+            viewModel.setMonitoringEnabled(true)
+        }
+    }
+
+    val requestMissingPermissions: () -> Unit = {
+        val missingFg = WatchPermissions.missingForegroundPermissions(context)
+        if (missingFg.isNotEmpty()) {
+            foregroundPermissionsLauncher.launch(missingFg)
+        } else if (!WatchPermissions.hasBackgroundPermission(context)) {
+            backgroundPermissionLauncher.launch(WatchPermissions.backgroundHeartRatePermission())
+        }
+    }
+
+    // Automatically prompt on Watch when new Wear OS 6 vital permissions are missing
+    LaunchedEffect(Unit) {
+        if (!didAutoPrompt) {
+            didAutoPrompt = true
+            val missingFg = WatchPermissions.missingForegroundPermissions(context)
+            if (missingFg.isNotEmpty()) {
+                foregroundPermissionsLauncher.launch(missingFg)
+            } else if (!WatchPermissions.hasBackgroundPermission(context)) {
+                backgroundPermissionLauncher.launch(WatchPermissions.backgroundHeartRatePermission())
+            }
+        }
+    }
+
+    // Refresh permissions & manage foreground live MeasureClient ONLY while Watch UI is visible
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.startForegroundLiveHeartRate()
+                Lifecycle.Event.ON_RESUME -> viewModel.refreshEnvironment()
+                Lifecycle.Event.ON_STOP -> viewModel.stopForegroundLiveHeartRate()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.stopForegroundLiveHeartRate()
         }
     }
 
     WearMonitorContent(
         state = state,
         onToggleMonitoring = { enable ->
-            if (enable && !state.hasForegroundPermission) {
-                foregroundPermissionLauncher.launch(WatchPermissions.foregroundHeartRatePermission())
-            } else if (enable && !state.hasBackgroundPermission) {
-                backgroundPermissionLauncher.launch(WatchPermissions.backgroundHeartRatePermission())
+            if (enable && !WatchPermissions.hasAllRequiredPermissions(context)) {
+                requestMissingPermissions()
             } else {
                 viewModel.setMonitoringEnabled(enable)
             }
         },
-        onRequestPermissions = {
-            if (!state.hasForegroundPermission) {
-                foregroundPermissionLauncher.launch(WatchPermissions.foregroundHeartRatePermission())
-            } else if (!state.hasBackgroundPermission) {
-                backgroundPermissionLauncher.launch(WatchPermissions.backgroundHeartRatePermission())
-            }
-        },
+        onRequestPermissions = requestMissingPermissions,
         onToggleBatterySaver = viewModel::setBatterySaverBatching,
         onMeasureSpotHrv = {
             if (!state.hasForegroundPermission) {
-                foregroundPermissionLauncher.launch(WatchPermissions.foregroundHeartRatePermission())
+                requestMissingPermissions()
             } else {
                 viewModel.measureSpotHrv()
             }
         },
-        onMeasureSpotSkinTemp = viewModel::measureSpotSkinTemp,
+        onMeasureSpotSkinTemp = {
+            if (!state.hasAllForegroundVitalsPermission) {
+                requestMissingPermissions()
+            } else {
+                viewModel.measureSpotSkinTemp()
+            }
+        },
         onSyncNow = viewModel::syncNow
     )
 }
@@ -201,6 +254,7 @@ private fun WearMonitorContent(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
+                            val displayedBpm = state.liveBpm ?: state.latestSample?.bpm
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -211,7 +265,7 @@ private fun WearMonitorContent(
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    text = state.latestSample?.let { "${it.bpm.roundToInt()} BPM" } ?: "-- BPM",
+                                    text = displayedBpm?.let { "${it.roundToInt()} BPM" } ?: "-- BPM",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -235,25 +289,32 @@ private fun WearMonitorContent(
                     }
                 }
 
-                if (!state.hasForegroundPermission || !state.hasBackgroundPermission) {
+                if (!state.hasAllForegroundVitalsPermission || !state.hasBackgroundPermission) {
                     item {
                         Button(
                             onClick = onRequestPermissions,
                             label = {
                                 Text(
-                                    text = if (!state.hasForegroundPermission) {
-                                        "Grant HR Sensor"
-                                    } else {
-                                        "Allow Background HR"
+                                    text = when {
+                                        !state.hasForegroundPermission -> "Grant Sensor Perms"
+                                        !state.hasBackgroundPermission -> "Allow Background HR"
+                                        else -> "Grant Vitals (${state.missingPermissionsCount})"
                                     },
                                     maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            secondaryLabel = {
+                                Text(
+                                    text = "${state.missingPermissionsCount} pending",
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             },
                             icon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Security,
-                                    contentDescription = "Sensor Permission"
+                                    contentDescription = "Sensor Permissions"
                                 )
                             },
                             transformation = SurfaceTransformation(transformationSpec),
@@ -323,16 +384,15 @@ private fun WearMonitorContent(
                 item {
                     Button(
                         onClick = onMeasureSpotHrv,
-                        enabled = !state.isMeasuringSpotVital &&
-                            (state.vitalSensorCapabilities.hasHeartBeatRriSensor || !state.hasForegroundPermission),
+                        enabled = !state.isMeasuringSpotVital,
                         label = { Text("Spot HRV (22s)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = {
                             Text(
                                 text = when {
                                     state.isMeasuringSpotVital -> "Sampling beats..."
                                     !state.hasForegroundPermission -> "Needs HR permission"
-                                    state.vitalSensorCapabilities.hasHeartBeatRriSensor -> "R-R RMSSD sensor"
-                                    else -> "Sensor unavailable"
+                                    state.vitalSensorCapabilities.hasHeartBeatRriSensor -> "R-R sensor ready"
+                                    else -> "Probe raw IBI / R-R"
                                 },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -356,14 +416,14 @@ private fun WearMonitorContent(
                 item {
                     Button(
                         onClick = onMeasureSpotSkinTemp,
-                        enabled = !state.isMeasuringSpotVital && state.vitalSensorCapabilities.hasSkinTemperatureSensor,
+                        enabled = !state.isMeasuringSpotVital,
                         label = { Text("Spot Skin Temp", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = {
                             Text(
                                 text = when {
                                     state.isMeasuringSpotVital -> "Reading temp..."
-                                    state.vitalSensorCapabilities.hasSkinTemperatureSensor -> "Wrist temp sensor"
-                                    else -> "Vendor restricted"
+                                    state.vitalSensorCapabilities.hasSkinTemperatureSensor -> "Wrist temp ready"
+                                    else -> "Probe skin temp HAL"
                                 },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -399,15 +459,18 @@ private fun WearMonitorContent(
                         } else {
                             "Never"
                         }
-                        val hwSupport = when (state.supportsPassiveHeartRate) {
-                            true -> "Supported"
+                        val passiveLabel = when (state.supportsPassiveHeartRate) {
+                            true -> "Active"
                             false -> "Unsupported"
                             null -> "Checking..."
                         }
-                        val rriLabel = if (state.vitalSensorCapabilities.hasHeartBeatRriSensor) "Ready" else "Restricted"
-                        val tempLabel = if (state.vitalSensorCapabilities.hasSkinTemperatureSensor) "Ready" else "Restricted"
+                        val liveLabel = when (state.supportsMeasureHeartRate) {
+                            true -> "Ready"
+                            false -> "N/A"
+                            null -> "..."
+                        }
                         Text(
-                            text = "Passive HR: $hwSupport\nR-R HRV: $rriLabel • Temp: $tempLabel\nLast BLE Sync: $lastSyncLabel",
+                            text = "Passive HR: $passiveLabel • Live: $liveLabel\nSensors: ${state.vitalSensorCapabilities.sensorInventorySummary}\nLast BLE Sync: $lastSyncLabel",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

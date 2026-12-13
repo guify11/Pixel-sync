@@ -16,10 +16,12 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToLong
 
 data class WatchVitalSensorCapabilities(
-    val hasHeartBeatRriSensor: Boolean,
-    val hasSkinTemperatureSensor: Boolean,
-    val hasVendorSpO2Sensor: Boolean,
-    val hasVendorRespiratorySensor: Boolean
+    val hasHeartRateSensor: Boolean = false,
+    val hasHeartBeatRriSensor: Boolean = false,
+    val hasSkinTemperatureSensor: Boolean = false,
+    val hasVendorSpO2Sensor: Boolean = false,
+    val hasVendorRespiratorySensor: Boolean = false,
+    val sensorInventorySummary: String = "Checking sensors..."
 )
 
 /**
@@ -27,41 +29,59 @@ data class WatchVitalSensorCapabilities(
  * strictly bounded one-shot spot captures (immediately unregistering listeners
  * on completion) to preserve Pixel Watch 2 battery life.
  */
-class WearVitalsSensorProber(private val context: Context) {
+class WearVitalsSensorProber(context: Context) {
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
     fun probeCapabilities(): WatchVitalSensorCapabilities {
         val allSensors = sensorManager.getSensorList(Sensor.TYPE_ALL)
-        val hasHeartBeat = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_BEAT) != null
-        val hasSkinTemp = findSkinTempSensor(allSensors) != null
-        val hasSpO2 = findVendorSensor(allSensors, listOf("spo2", "oxygen", "blood_oxygen")) != null
-        val hasResp = findVendorSensor(allSensors, listOf("respir", "breath")) != null
+        val hasHrSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE) != null ||
+            allSensors.any { it.type == Sensor.TYPE_HEART_RATE }
+        val heartBeatSensor = findHeartBeatSensor(allSensors)
+        val skinTempSensor = findSkinTempSensor(allSensors)
+        val spo2Sensor = findVendorSensor(allSensors, listOf("spo2", "oxygen", "blood_oxygen"))
+        val respSensor = findVendorSensor(allSensors, listOf("respir", "breath"))
+
+        val detectedLabels = buildList {
+            if (hasHrSensor) add("HR")
+            if (heartBeatSensor != null) add("RRI/HRV")
+            if (skinTempSensor != null) add("SkinTemp")
+            if (spo2Sensor != null) add("SpO2")
+            if (respSensor != null) add("Resp")
+        }
+        val summary = if (detectedLabels.isEmpty()) {
+            "Health Services MCU (${allSensors.size} HAL sensors)"
+        } else {
+            detectedLabels.joinToString(" • ")
+        }
 
         return WatchVitalSensorCapabilities(
-            hasHeartBeatRriSensor = hasHeartBeat,
-            hasSkinTemperatureSensor = hasSkinTemp,
-            hasVendorSpO2Sensor = hasSpO2,
-            hasVendorRespiratorySensor = hasResp
+            hasHeartRateSensor = hasHrSensor,
+            hasHeartBeatRriSensor = heartBeatSensor != null,
+            hasSkinTemperatureSensor = skinTempSensor != null,
+            hasVendorSpO2Sensor = spo2Sensor != null,
+            hasVendorRespiratorySensor = respSensor != null,
+            sensorInventorySummary = summary
         )
     }
 
     /**
      * Collects real hardware beat-to-beat timestamps from Sensor.TYPE_HEART_BEAT
-     * for up to 22 seconds and computes genuine HRV RMSSD (ms).
-     * Returns null if the watch firmware restricts TYPE_HEART_BEAT or fewer than
-     * 9 valid beats are observed.
+     * (or vendor IBI/PPI/RRI sensor if exposed) for up to 22 seconds and computes
+     * genuine HRV RMSSD (ms). Returns null if the watch firmware restricts raw IBI
+     * or fewer than 9 valid beats are observed.
      */
     suspend fun captureSpotHrvRmssd(timeoutMs: Long = 22_000L): VitalReadingPayload? {
-        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_BEAT) ?: return null
+        val allSensors = sensorManager.getSensorList(Sensor.TYPE_ALL)
+        val sensor = findHeartBeatSensor(allSensors) ?: return null
         val beatTimestampsNs = mutableListOf<Long>()
 
         val collected = withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val listener = object : SensorEventListener {
                     override fun onSensorChanged(event: SensorEvent) {
-                        val confidence = event.values.firstOrNull() ?: 0f
-                        if (confidence > 0f) {
+                        val value = event.values.firstOrNull() ?: 0f
+                        if (value > 0f) {
                             beatTimestampsNs += event.timestamp
                             if (beatTimestampsNs.size >= 16 && cont.isActive) {
                                 sensorManager.unregisterListener(this)
@@ -89,7 +109,7 @@ class WearVitalsSensorProber(private val context: Context) {
         } ?: beatTimestampsNs.toList()
 
         val rmssdMs = HrvRmssdCalculator.computeRmssdMs(collected) ?: return null
-        Log.i(TAG, "Captured real HRV RMSSD = $rmssdMs ms from ${collected.size} beats")
+        Log.i(TAG, "Captured real HRV RMSSD = $rmssdMs ms from ${collected.size} beats (${sensor.name})")
         return VitalReadingPayload(
             readingId = UUID.randomUUID().toString(),
             metricType = VitalMetricType.HRV_RMSSD,
@@ -153,13 +173,33 @@ class WearVitalsSensorProber(private val context: Context) {
         )
     }
 
+    private fun findHeartBeatSensor(sensors: List<Sensor>): Sensor? {
+        sensorManager.getDefaultSensor(Sensor.TYPE_HEART_BEAT)?.let { return it }
+        return sensors.firstOrNull { sensor ->
+            if (sensor.type == Sensor.TYPE_HEART_BEAT) return@firstOrNull true
+            val st = sensor.stringType.lowercase()
+            val nm = sensor.name.lowercase()
+            st.contains("heart_beat") ||
+                nm.contains("heart beat") ||
+                st.contains("ibi") ||
+                st.contains("ppi") ||
+                st.contains("rri") ||
+                st.contains("hrv") ||
+                nm.contains("ibi") ||
+                nm.contains("hrv")
+        }
+    }
+
     private fun findSkinTempSensor(sensors: List<Sensor>): Sensor? {
+        val ignoredKeywords = listOf("battery", "cpu", "soc", "charger", "pmic", "usb", "board", "pa_therm")
         return sensors.firstOrNull { sensor ->
             val st = sensor.stringType.lowercase()
             val nm = sensor.name.lowercase()
-            (st.contains("skin") && st.contains("temp")) ||
-                (nm.contains("skin") && nm.contains("temp")) ||
-                st.contains("wrist_temp")
+            if (ignoredKeywords.any { st.contains(it) || nm.contains(it) }) return@firstOrNull false
+            ((st.contains("skin") || st.contains("wrist") || st.contains("body")) && st.contains("temp")) ||
+                ((nm.contains("skin") || nm.contains("wrist") || nm.contains("body")) && nm.contains("temp")) ||
+                st.contains("skintemp") ||
+                nm.contains("skintemp")
         }
     }
 

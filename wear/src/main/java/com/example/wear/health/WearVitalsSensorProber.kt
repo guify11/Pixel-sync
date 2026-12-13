@@ -49,10 +49,28 @@ class WearVitalsSensorProber(context: Context) {
             if (spo2Sensor != null) add("SpO2")
             if (respSensor != null) add("Resp")
         }
-        val summary = if (detectedLabels.isEmpty()) {
-            "Health Services MCU (${allSensors.size} HAL sensors)"
-        } else {
-            detectedLabels.joinToString(" • ")
+        val extraHalSensors = allSensors
+            .filter { it.type >= Sensor.TYPE_DEVICE_PRIVATE_BASE }
+            .map { it.name.take(18) }
+            .filterNot { name ->
+                val lc = name.lowercase()
+                listOf("accel", "gyro", "mag", "baro", "light", "prox", "step", "tilt", "wake", "glance", "orient", "gravity")
+                    .any { lc.contains(it) }
+            }
+            .distinct()
+            .take(3)
+
+        val summary = buildString {
+            append(
+                if (detectedLabels.isEmpty()) {
+                    "MCU (${allSensors.size} sensors)"
+                } else {
+                    detectedLabels.joinToString(" • ")
+                }
+            )
+            if (extraHalSensors.isNotEmpty()) {
+                append(" [${extraHalSensors.joinToString(",")}]")
+            }
         }
 
         return WatchVitalSensorCapabilities(

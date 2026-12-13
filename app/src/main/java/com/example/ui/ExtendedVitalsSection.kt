@@ -17,10 +17,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Air
 import androidx.compose.material.icons.rounded.Bloodtype
-import androidx.compose.material.icons.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.WaterDrop
@@ -61,7 +61,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private fun iconForMetric(type: VitalMetricType): ImageVector = when (type) {
-    VitalMetricType.VO2_MAX -> Icons.Rounded.DirectionsRun
+    VitalMetricType.VO2_MAX -> Icons.AutoMirrored.Rounded.DirectionsRun
     VitalMetricType.RESPIRATORY_RATE -> Icons.Rounded.Air
     VitalMetricType.BLOOD_PRESSURE -> Icons.Rounded.Bloodtype
     VitalMetricType.OXYGEN_SATURATION -> Icons.Rounded.WaterDrop
